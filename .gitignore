@@ -9,3 +9,20 @@ dist/
 .idea/
 .vscode/
 .DS_Store
+
+# Terraform
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+!*.tfvars.example
+*.tfplan
+crash*.log
+
+# Ключи и доступы
+kubeconfig*
+*.kubeconfig
+*.pem
+*.key
+key.json
+authorized_key.json

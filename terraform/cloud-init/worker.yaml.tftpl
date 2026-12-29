@@ -1,0 +1,27 @@
+#cloud-config
+users:
+  - name: ubuntu
+    groups: sudo
+    shell: /bin/bash
+    sudo: "ALL=(ALL) NOPASSWD:ALL"
+    ssh_authorized_keys:
+      - ${ssh_public_key}
+
+write_files:
+  - path: /usr/local/sbin/install-k3s.sh
+    permissions: "0700"
+    content: |
+      #!/bin/bash
+      export INSTALL_K3S_CHANNEL="stable"
+      export K3S_TOKEN="${k3s_token}"
+      export K3S_URL="https://${control_private_ip}:6443"
+      export INSTALL_K3S_EXEC="agent --node-name worker"
+      # Повторяем, пока не скачается: сеть при первом запуске может быть ещё не готова
+      for i in $(seq 1 20); do
+        curl -sfL https://get.k3s.io -o /tmp/k3s.sh && sh /tmp/k3s.sh && exit 0
+        sleep 15
+      done
+      exit 1
+
+runcmd:
+  - /usr/local/sbin/install-k3s.sh
