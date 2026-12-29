@@ -90,7 +90,10 @@ jobs:
     name: Deploy to K8S
     if: startsWith(github.ref, 'refs/tags/v')
     needs: build
-    runs-on: ubuntu-latest
+    # Раннер стоит на машине control (scripts/setup-runner.sh): внешний доступ к кластеру не нужен
+    runs-on: [self-hosted, k3s]
+    env:
+      KUBECONFIG: /home/runner/.kube/config
     concurrency: deploy
     steps:
       - uses: actions/checkout@v7
@@ -98,59 +101,40 @@ jobs:
       - name: Get version from tag
         run: echo "VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
 
+      # Кластер скачивает образы без пароля, поэтому пакеты должны быть публичными
       - name: Check that images are public
         run: |
           for app in backend frontend; do
-            if ! docker manifest inspect "$REGISTRY/notes-$app:$VERSION" > /dev/null; then
+            NAME="${REGISTRY#ghcr.io/}/notes-$app"
+            TOKEN=$(curl -s "https://ghcr.io/token?service=ghcr.io&scope=repository:$NAME:pull" | sed -nE 's/.*"token":"([^"]+)".*/\1/p')
+            if ! curl -fsS -o /dev/null -H "Authorization: Bearer $TOKEN" \
+              -H "Accept: application/vnd.oci.image.index.v1+json" \
+              -H "Accept: application/vnd.docker.distribution.manifest.v2+json" \
+              "https://ghcr.io/v2/$NAME/manifests/$VERSION"; then
               echo "::error::Образ notes-$app недоступен без пароля. Сделайте пакет публичным и перезапустите этот job"
               exit 1
             fi
           done
-
-      - name: Prepare cluster access
-        env:
-          KUBECONFIG_B64: ${{ secrets.KUBECONFIG_B64 }}
-        run: |
-          umask 077
-          mkdir -p ~/.kube
-          echo "$KUBECONFIG_B64" | base64 -d > ~/.kube/config
-          # Связь с кластером бывает нестабильной, поэтому команды повторяются при сбое
-          cat > "$RUNNER_TEMP/retry.sh" <<'EOF'
-          retry() {
-            local n=$1; shift
-            for i in $(seq 1 "$n"); do
-              "$@" && return 0
-              echo "Попытка $i из $n не удалась, повторяю"
-              sleep 5
-            done
-            echo "::error::Не удалось выполнить: $1 $2 $3 $4"
-            return 1
-          }
-          EOF
 
       - name: Deploy new version
         env:
           DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
         run: |
           test -n "$DB_PASSWORD" || { echo "::error::Не задан секрет DB_PASSWORD"; exit 1; }
-          source "$RUNNER_TEMP/retry.sh"
-          umask 077
+          kubectl apply -f k8s/namespace.yaml
           kubectl -n notes create secret generic notes-db \
             --from-literal=DB_PASSWORD="$DB_PASSWORD" \
-            --dry-run=client -o yaml > "$RUNNER_TEMP/secret.yaml"
+            --dry-run=client -o yaml | kubectl apply -f -
           sed -i "s/newTag: .*/newTag: \"$VERSION\"/" k8s/kustomization.yaml
-
-          retry 15 kubectl apply -f k8s/namespace.yaml
-          retry 15 kubectl apply -f "$RUNNER_TEMP/secret.yaml"
-          retry 15 kubectl apply -k k8s
-          retry 6 kubectl -n notes rollout status statefulset/postgres --timeout=120s
-          retry 6 kubectl -n notes rollout status deployment/backend --timeout=120s
-          retry 6 kubectl -n notes rollout status deployment/frontend --timeout=120s
+          kubectl apply -k k8s
+          kubectl -n notes rollout status statefulset/postgres --timeout=300s
+          kubectl -n notes rollout status deployment/backend --timeout=300s
+          kubectl -n notes rollout status deployment/frontend --timeout=300s
 
       - name: Check version in running app
         run: |
-          HOST=$(kubectl config view --minify -o jsonpath='{.clusters[0].cluster.server}' | sed -E 's#https://([^:/]+).*#\1#')
-          for i in $(seq 1 20); do
+          HOST=$(kubectl get node control -o jsonpath='{.status.addresses[?(@.type=="InternalIP")].address}')
+          for i in $(seq 1 12); do
             INFO=$(curl -s -m 10 "http://$HOST/api/info" || true)
             echo "$INFO"
             if echo "$INFO" | grep -q "\"version\":\"$VERSION\""; then exit 0; fi
@@ -162,6 +146,6 @@ jobs:
       - name: Show cluster state
         if: always()
         run: |
-          source "$RUNNER_TEMP/retry.sh"
-          retry 5 kubectl -n notes get pods -o wide || true
-          retry 5 kubectl -n notes get events --sort-by=.lastTimestamp || true
+          kubectl get nodes -o wide || true
+          kubectl -n notes get pods -o wide || true
+          kubectl -n notes get events --sort-by=.lastTimestamp | tail -20 || true
