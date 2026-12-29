@@ -1,0 +1,122 @@
+apiVersion: helm.cattle.io/v1
+kind: HelmChart
+metadata:
+  name: monitoring
+  namespace: kube-system
+spec:
+  repo: https://prometheus-community.github.io/helm-charts
+  chart: kube-prometheus-stack
+  version: 96.13.1
+  targetNamespace: monitoring
+  valuesContent: |
+    # В k3s эти компоненты встроены в один процесс и отдельно не опрашиваются
+    kubeControllerManager:
+      enabled: false
+    kubeScheduler:
+      enabled: false
+    kubeProxy:
+      enabled: false
+    kubeEtcd:
+      enabled: false
+
+    grafana:
+      admin:
+        existingSecret: grafana-admin
+        userKey: admin-user
+        passwordKey: admin-password
+      # Grafana открывается по адресу приложения с путём /grafana
+      ingress:
+        enabled: true
+        ingressClassName: traefik
+        path: /grafana
+        pathType: Prefix
+      grafana.ini:
+        server:
+          root_url: https://d5dkqsvvs4ch8d4qmn3l.sive1a5y.apigw.yandexcloud.net/grafana/
+          serve_from_sub_path: true
+          enable_gzip: true
+        security:
+          csrf_trusted_origins: d5dkqsvvs4ch8d4qmn3l.sive1a5y.apigw.yandexcloud.net
+        analytics:
+          check_for_updates: false
+          reporting_enabled: false
+      sidecar:
+        datasources:
+          initDatasources: true
+      resources:
+        requests:
+          cpu: 50m
+          memory: 192Mi
+        limits:
+          memory: 768Mi
+
+    prometheus:
+      prometheusSpec:
+        retention: 5d
+        retentionSize: 2GB
+        resources:
+          requests:
+            cpu: 100m
+            memory: 400Mi
+          limits:
+            memory: 1536Mi
+        storageSpec:
+          volumeClaimTemplate:
+            spec:
+              storageClassName: local-path
+              accessModes: ["ReadWriteOnce"]
+              resources:
+                requests:
+                  storage: 3Gi
+        # Метрики самого приложения: backend отдаёт их на /metrics
+        additionalScrapeConfigs:
+          - job_name: notes-backend
+            kubernetes_sd_configs:
+              - role: pod
+                namespaces:
+                  names: [notes]
+            relabel_configs:
+              - source_labels: [__meta_kubernetes_pod_label_app]
+                regex: backend
+                action: keep
+              - source_labels: [__meta_kubernetes_pod_name]
+                target_label: pod
+              - source_labels: [__meta_kubernetes_namespace]
+                target_label: namespace
+
+    additionalPrometheusRulesMap:
+      notes:
+        groups:
+          - name: notes-app
+            rules:
+              - alert: NotesAppUnavailable
+                expr: kube_deployment_status_replicas_available{namespace="notes"} < kube_deployment_spec_replicas{namespace="notes"}
+                for: 1m
+                labels:
+                  severity: critical
+                annotations:
+                  summary: "{{ $labels.deployment }}: доступны не все копии"
+                  description: "Готовых подов: {{ $value }}. Проверьте kubectl -n notes get pods"
+          - name: notes-nodes
+            rules:
+              - alert: NodeCpuHigh
+                expr: 100 * (1 - avg by (instance) (rate(node_cpu_seconds_total{mode="idle"}[5m]))) > 85
+                for: 5m
+                labels:
+                  severity: warning
+                annotations:
+                  summary: "{{ $labels.instance }}: загрузка CPU выше 85%"
+              - alert: NodeMemoryHigh
+                expr: 100 * (1 - node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes) > 90
+                for: 5m
+                labels:
+                  severity: warning
+                annotations:
+                  summary: "{{ $labels.instance }}: занято больше 90% памяти"
+              - alert: NodeDiskHigh
+                expr: 100 * (1 - node_filesystem_avail_bytes{mountpoint="/"} / node_filesystem_size_bytes{mountpoint="/"}) > 85
+                for: 5m
+                labels:
+                  severity: warning
+                annotations:
+                  summary: "{{ $labels.instance }}: диск заполнен больше чем на 85%"
