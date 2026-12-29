@@ -1,0 +1,158 @@
+name: CI/CD
+
+# Обычный коммит или pull request: только тесты.
+# Тег вида v1.2.3: тесты, сборка образов и деплой этой версии в кластер.
+on:
+  push:
+    branches: [main]
+    tags: ["v*.*.*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  REGISTRY: ghcr.io/gleb-matveev
+
+jobs:
+  test:
+    name: Tests
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: notes
+          POSTGRES_USER: notes
+          POSTGRES_PASSWORD: notes
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U notes -d notes"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Backend tests
+        working-directory: backend
+        run: |
+          pip install -r requirements-dev.txt
+          pytest -v
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+
+      - name: Frontend build
+        working-directory: frontend
+        run: |
+          npm install
+          npm run build
+
+  build:
+    name: Build ${{ matrix.app }}
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      matrix:
+        app: [backend, frontend]
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Get version from tag
+        run: echo "VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
+
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: docker/build-push-action@v7
+        with:
+          context: ./${{ matrix.app }}
+          push: true
+          build-args: APP_VERSION=${{ env.VERSION }}
+          tags: ${{ env.REGISTRY }}/notes-${{ matrix.app }}:${{ env.VERSION }}
+          labels: org.opencontainers.image.source=https://github.com/${{ github.repository }}
+
+  deploy:
+    name: Deploy to K8S
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    concurrency: deploy
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Get version from tag
+        run: echo "VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
+
+      - name: Check that images are public
+        run: |
+          for app in backend frontend; do
+            if ! docker manifest inspect "$REGISTRY/notes-$app:$VERSION" > /dev/null; then
+              echo "::error::Образ notes-$app недоступен без пароля. Сделайте пакет публичным и перезапустите этот job"
+              exit 1
+            fi
+          done
+
+      - name: Connect to cluster
+        env:
+          KUBECONFIG_B64: ${{ secrets.KUBECONFIG_B64 }}
+        run: |
+          umask 077
+          mkdir -p ~/.kube
+          echo "$KUBECONFIG_B64" | base64 -d > ~/.kube/config
+          for i in 1 2 3 4 5; do
+            kubectl get nodes --request-timeout=15s && exit 0
+            sleep 5
+          done
+          echo "::error::Кластер недоступен с этого раннера"
+          exit 1
+
+      - name: Create namespace and DB password
+        env:
+          DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
+        run: |
+          test -n "$DB_PASSWORD" || { echo "::error::Не задан секрет DB_PASSWORD"; exit 1; }
+          kubectl apply -f k8s/namespace.yaml
+          kubectl -n notes create secret generic notes-db \
+            --from-literal=DB_PASSWORD="$DB_PASSWORD" \
+            --dry-run=client -o yaml | kubectl apply -f -
+
+      - name: Deploy new version
+        run: |
+          sed -i "s/newTag: .*/newTag: \"$VERSION\"/" k8s/kustomization.yaml
+          kubectl apply -k k8s
+          kubectl -n notes rollout status statefulset/postgres --timeout=300s
+          kubectl -n notes rollout status deployment/backend --timeout=300s
+          kubectl -n notes rollout status deployment/frontend --timeout=300s
+
+      - name: Check version in running app
+        run: |
+          HOST=$(kubectl config view --minify -o jsonpath='{.clusters[0].cluster.server}' | sed -E 's#https://([^:/]+).*#\1#')
+          for i in $(seq 1 12); do
+            INFO=$(curl -s -m 10 "http://$HOST/api/info" || true)
+            echo "$INFO"
+            if echo "$INFO" | grep -q "\"version\":\"$VERSION\""; then exit 0; fi
+            sleep 5
+          done
+          echo "::error::Приложение не отвечает версией $VERSION"
+          exit 1
+
+      - name: Show cluster state
+        if: always()
+        run: |
+          kubectl -n notes get pods -o wide || true
+          kubectl -n notes get events --sort-by=.lastTimestamp | tail -20 || true
