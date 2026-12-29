@@ -40,9 +40,12 @@ spec:
         analytics:
           check_for_updates: false
           reporting_enabled: false
+      # Grafana работает с путём /grafana, поэтому и внутренние запросы идут с ним
       sidecar:
         datasources:
-          initDatasources: true
+          reloadURL: http://localhost:3000/grafana/api/admin/provisioning/datasources/reload
+        dashboards:
+          reloadURL: http://localhost:3000/grafana/api/admin/provisioning/dashboards/reload
       resources:
         requests:
           cpu: 50m

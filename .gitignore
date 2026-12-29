@@ -26,3 +26,4 @@ kubeconfig*
 *.key
 key.json
 authorized_key.json
+secrets.md
