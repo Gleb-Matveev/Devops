@@ -5,6 +5,8 @@ const API = "/api";
 const $ = (id) => document.getElementById(id);
 
 let lastIds = new Set();
+let lastQuery = "";
+let loadSeq = 0;
 
 function showError(msg) {
   $("error").textContent = msg;
@@ -26,14 +28,14 @@ function formatTs(iso) {
   return `[${pad(d.getDate())}.${pad(d.getMonth() + 1)} ${pad(d.getHours())}:${pad(d.getMinutes())}]`;
 }
 
-function renderNotes(notes) {
+function renderNotes(notes, query) {
   const list = $("notes");
   list.innerHTML = "";
 
   const ordered = [...notes].reverse();
   for (const n of ordered) {
     const li = document.createElement("li");
-    if (lastIds.size && !lastIds.has(n.id)) li.classList.add("fresh");
+    if (query === lastQuery && lastIds.size && !lastIds.has(n.id)) li.classList.add("fresh");
 
     const ts = document.createElement("span");
     ts.className = "ts";
@@ -58,7 +60,9 @@ function renderNotes(notes) {
   }
 
   lastIds = new Set(notes.map((n) => n.id));
+  lastQuery = query;
   $("empty").hidden = notes.length > 0;
+  $("empty").textContent = query ? "-- ничего не найдено --" : "-- журнал пуст --";
   $("count").textContent = `${notes.length} ${notes.length === 1 ? "entry" : "entries"}`;
 
   const body = document.querySelector(".term-body");
@@ -66,8 +70,12 @@ function renderNotes(notes) {
 }
 
 async function loadNotes() {
+  const query = $("search").value.trim();
+  const seq = ++loadSeq;
   try {
-    renderNotes(await request("/notes"));
+    const notes = await request(`/notes?q=${encodeURIComponent(query)}`);
+    if (seq !== loadSeq) return;
+    renderNotes(notes, query);
     showError("");
   } catch (e) {
     showError(`не удалось загрузить журнал (${e.message})`);
@@ -91,14 +99,21 @@ $("note-form").addEventListener("submit", async (ev) => {
   try {
     await request("/notes", { method: "POST", body: JSON.stringify({ text }) });
     input.value = "";
+    $("search").value = "";
     await loadNotes();
   } catch (e) {
     showError(`add: ${e.message}`);
   }
 });
 
+let searchTimer;
+$("search").addEventListener("input", () => {
+  clearTimeout(searchTimer);
+  searchTimer = setTimeout(loadNotes, 200);
+});
+
 document.querySelector(".term").addEventListener("click", (ev) => {
-  if (!window.getSelection().toString() && ev.target.tagName !== "BUTTON") {
+  if (!window.getSelection().toString() && !ev.target.closest("button, .search")) {
     $("note-text").focus();
   }
 });

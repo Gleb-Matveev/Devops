@@ -52,6 +52,19 @@ body {
 
 .term-title { color: var(--amber); }
 
+.search { flex: 1; display: flex; gap: 6px; margin: 0 16px; }
+.search input {
+  flex: 1;
+  min-width: 0;
+  background: transparent;
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  outline: none;
+  color: var(--text);
+  font: inherit;
+}
+.search input:focus { border-color: var(--amber); }
+
 .term-body {
   flex: 1;
   overflow-y: auto;

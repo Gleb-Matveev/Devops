@@ -3,7 +3,7 @@ import socket
 from contextlib import asynccontextmanager, contextmanager
 
 import psycopg2
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from prometheus_fastapi_instrumentator import Instrumentator
 from pydantic import BaseModel, Field
@@ -95,10 +95,14 @@ def info():
 
 
 @app.get("/api/notes")
-def list_notes():
+def list_notes(q: str = Query(default="", max_length=500)):
     init_db()
+    pattern = q.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
     with db_cursor() as cur:
-        cur.execute("SELECT id, text, created_at FROM notes ORDER BY id DESC")
+        cur.execute(
+            "SELECT id, text, created_at FROM notes WHERE text ILIKE %s ORDER BY id DESC",
+            (f"%{pattern}%",),
+        )
         rows = cur.fetchall()
     return [
         {"id": r[0], "text": r[1], "created_at": r[2].isoformat()} for r in rows

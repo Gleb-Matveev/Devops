@@ -63,3 +63,24 @@ def test_notes_crud():
 
     r = client.delete(f"/api/notes/{note_id}")
     assert r.status_code == 404
+
+
+@needs_db
+def test_notes_search():
+    created = [
+        client.post("/api/notes", json={"text": text}).json()["id"]
+        for text in ("Купить МОЛОКО", "скидка 50% в магазине", "позвонить маме")
+    ]
+    try:
+        def search(q):
+            found = {n["id"] for n in client.get("/api/notes", params={"q": q}).json()}
+            return [i for i in created if i in found]
+
+        assert search("молоко") == [created[0]]
+        assert search("50%") == [created[1]]
+        assert search("%") == [created[1]]
+        assert search("нет такой заметки") == []
+        assert search("") == created
+    finally:
+        for note_id in created:
+            client.delete(f"/api/notes/{note_id}")
