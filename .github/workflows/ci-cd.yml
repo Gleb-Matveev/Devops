@@ -107,42 +107,50 @@ jobs:
             fi
           done
 
-      - name: Connect to cluster
+      - name: Prepare cluster access
         env:
           KUBECONFIG_B64: ${{ secrets.KUBECONFIG_B64 }}
         run: |
           umask 077
           mkdir -p ~/.kube
           echo "$KUBECONFIG_B64" | base64 -d > ~/.kube/config
-          for i in 1 2 3 4 5; do
-            kubectl get nodes --request-timeout=15s && exit 0
-            sleep 5
-          done
-          echo "::error::Кластер недоступен с этого раннера"
-          exit 1
+          # Связь с кластером бывает нестабильной, поэтому команды повторяются при сбое
+          cat > "$RUNNER_TEMP/retry.sh" <<'EOF'
+          retry() {
+            local n=$1; shift
+            for i in $(seq 1 "$n"); do
+              "$@" && return 0
+              echo "Попытка $i из $n не удалась, повторяю"
+              sleep 5
+            done
+            echo "::error::Не удалось выполнить: $1 $2 $3 $4"
+            return 1
+          }
+          EOF
 
-      - name: Create namespace and DB password
+      - name: Deploy new version
         env:
           DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
         run: |
           test -n "$DB_PASSWORD" || { echo "::error::Не задан секрет DB_PASSWORD"; exit 1; }
-          kubectl apply -f k8s/namespace.yaml
+          source "$RUNNER_TEMP/retry.sh"
+          umask 077
           kubectl -n notes create secret generic notes-db \
             --from-literal=DB_PASSWORD="$DB_PASSWORD" \
-            --dry-run=client -o yaml | kubectl apply -f -
-
-      - name: Deploy new version
-        run: |
+            --dry-run=client -o yaml > "$RUNNER_TEMP/secret.yaml"
           sed -i "s/newTag: .*/newTag: \"$VERSION\"/" k8s/kustomization.yaml
-          kubectl apply -k k8s
-          kubectl -n notes rollout status statefulset/postgres --timeout=300s
-          kubectl -n notes rollout status deployment/backend --timeout=300s
-          kubectl -n notes rollout status deployment/frontend --timeout=300s
+
+          retry 15 kubectl apply -f k8s/namespace.yaml
+          retry 15 kubectl apply -f "$RUNNER_TEMP/secret.yaml"
+          retry 15 kubectl apply -k k8s
+          retry 6 kubectl -n notes rollout status statefulset/postgres --timeout=120s
+          retry 6 kubectl -n notes rollout status deployment/backend --timeout=120s
+          retry 6 kubectl -n notes rollout status deployment/frontend --timeout=120s
 
       - name: Check version in running app
         run: |
           HOST=$(kubectl config view --minify -o jsonpath='{.clusters[0].cluster.server}' | sed -E 's#https://([^:/]+).*#\1#')
-          for i in $(seq 1 12); do
+          for i in $(seq 1 20); do
             INFO=$(curl -s -m 10 "http://$HOST/api/info" || true)
             echo "$INFO"
             if echo "$INFO" | grep -q "\"version\":\"$VERSION\""; then exit 0; fi
@@ -154,5 +162,6 @@ jobs:
       - name: Show cluster state
         if: always()
         run: |
-          kubectl -n notes get pods -o wide || true
-          kubectl -n notes get events --sort-by=.lastTimestamp | tail -20 || true
+          source "$RUNNER_TEMP/retry.sh"
+          retry 5 kubectl -n notes get pods -o wide || true
+          retry 5 kubectl -n notes get events --sort-by=.lastTimestamp || true
